@@ -1,0 +1,8 @@
+__pycache__/
+data/
+DonanaAcousticModel/
+.lock
+outputs
+.sqlite
+.agents
+.codex
