@@ -4,12 +4,14 @@ Set XENO_CANTO_API_KEY and run: python3 data_processing/download_species_birds.p
 Rerun to resume. The 1,000-recording species cap includes audio already on disk.
 Try A, then B, then C. If still below 200, try D, then E, then unrated until reaching 200.
 """
+import argparse
 import json
 import logging
 import os
 import re
 import sys
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -39,8 +41,70 @@ def quality_records(genus, epithet, grade, key):
         page += 1
 
 
+def duration_seconds(value):
+    """XC supplies m:ss or h:mm:ss. Unknown durations use the long-file rule."""
+    parts = str(value or "").strip().split(":")
+    if not 1 <= len(parts) <= 3 or not all(part.isdigit() for part in parts):
+        return float("inf")
+    seconds = 0
+    for part in parts:
+        seconds = seconds * 60 + int(part)
+    return seconds
+
+
+def download_candidates(records, ids, seen, target, pool, workers):
+    """Reserve at most the remaining slots; only successful saves count."""
+    failures = 0
+    records = iter(records)
+    while len(ids) < target:
+        batch = {}
+        for record in records:
+            stem = f"XC{int(record['id'])}"
+            if stem in seen or stem in batch or record.get("file") in (None, "", "restricted_species"):
+                continue
+            batch[stem] = pool.submit(save, record, AUDIO / "data")
+            if len(batch) >= min(workers, target - len(ids)):
+                break
+        if not batch:
+            break
+        for stem, future in batch.items():
+            try:
+                future.result()
+            except (OSError, ValueError, EOFError) as exc:
+                logging.error("%s: %s", stem, exc)
+                failures += 1
+            else:
+                ids.add(stem)
+                seen.add(stem)
+    return failures
+
+
+def collect_species(species, key, ids, seen, pool, workers):
+    genus, epithet = species.split()
+    failures = 0
+    for grades, target in [(("A", "B", "C"), LIMIT), (("D", "E", "unrated"), 200)]:
+        deferred = []
+
+        def short_records():
+            for grade in grades:
+                for record in quality_records(genus, epithet, grade, key):
+                    if duration_seconds(record.get("length")) <= 300:
+                        yield record
+                    elif len(ids) < min(500, target):
+                        deferred.append(record)
+
+        failures += download_candidates(short_records(), ids, seen, target, pool, workers)
+        failures += download_candidates(deferred, ids, seen, min(500, target), pool, workers)
+    return failures
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workers", type=int, default=4, help="Concurrent recording downloads (default: 4)")
+    workers = parser.parse_args().workers
+    if workers < 1:
+        parser.error("--workers must be positive")
     key = os.environ.get("XENO_CANTO_API_KEY")
     if not key:
         sys.exit("Set XENO_CANTO_API_KEY before running.")
@@ -54,29 +118,12 @@ def main():
             by_species[path.parent.name.replace("_", " ")].add(path.stem)
 
     failures = 0
-    for species in names:
-        genus, epithet = species.split()
-        ids = by_species[species]
-        logging.info("%s: %d already on disk", species, len(ids))
-        for grade in ("A", "B", "C", "D", "E", "unrated"):
-            target = LIMIT if grade in "ABC" else 200
-            if len(ids) >= target:
-                break
-            for record in quality_records(genus, epithet, grade, key):
-                stem = f"XC{int(record['id'])}"
-                if stem in seen or record.get("file") in (None, "", "restricted_species"):
-                    continue
-                try:
-                    save(record, AUDIO / "data")
-                except (OSError, ValueError, EOFError) as exc:
-                    logging.error("%s: %s", stem, exc)
-                    failures += 1
-                    continue
-                seen.add(stem)
-                ids.add(stem)
-                if len(ids) >= target:
-                    break
-        logging.info("%s: %d recordings retained", species, len(ids))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for species in names:
+            ids = by_species[species]
+            logging.info("%s: %d already on disk", species, len(ids))
+            failures += collect_species(species, key, ids, seen, pool, workers)
+            logging.info("%s: %d recordings retained", species, len(ids))
     if failures:
         sys.exit(f"{failures} failed downloads; rerun to retry.")
 
