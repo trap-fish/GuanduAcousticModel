@@ -4,7 +4,7 @@ import csv
 import hashlib
 import json
 import math
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -34,12 +34,15 @@ def records(manifest):
     return rows
 
 
-def smoke_subset(rows, manifest, limit):
+def smoke_subset(rows, manifest, limit, min_images=50):
     """Use only published train/validation windows whose images are ready."""
     if limit < 2:
         raise ValueError("--dry-run needs at least two classes")
+    full_counts = Counter(r["species"] for r in rows if r["split"] == "train")
     groups = {}
     for row in rows:
+        if full_counts[row["species"]] < min_images:
+            continue
         split = row["split"]
         if split not in ("train", "validation"):
             continue
@@ -64,6 +67,11 @@ class Windows(K.utils.Sequence):
         self.teacher = teacher
         self.rng = np.random.default_rng(args.seed)
         self.indices = np.arange(len(rows))
+        self.recordings = {}
+        if shuffle:
+            for i, row in enumerate(rows):
+                groups = self.recordings.setdefault(row["species"], defaultdict(list))
+                groups[row["xc_id"]].append(i)
         self.shuffle = shuffle
         self.on_epoch_end()
 
@@ -72,7 +80,18 @@ class Windows(K.utils.Sequence):
 
     def on_epoch_end(self):
         if self.shuffle:
-            self.rng.shuffle(self.indices)
+            draws = []
+            for groups in self.recordings.values():
+                # Preserve this species' epoch budget but divide it evenly among
+                # recordings. Randomize who receives the remaining draws.
+                windows = list(groups.values())
+                budget = sum(map(len, windows))
+                quota, remainder = divmod(budget, len(windows))
+                for rank, group in enumerate(self.rng.permutation(len(windows))):
+                    candidates = windows[group]
+                    count = quota + int(rank < remainder)
+                    draws.extend(self.rng.choice(candidates, count, replace=count > len(candidates)))
+            self.indices = self.rng.permutation(draws)
 
     def __getitem__(self, i):
         inputs, targets = [], []
@@ -185,13 +204,18 @@ def extend(args, train, val, labels):
     extractor = K.Model(base.input, base.get_layer("embedding").output)
     support = Windows(train, labels, args)
     sums = np.zeros((len(labels), 128), np.float64)
-    counts = np.zeros(len(labels), int)
+    # Compute equal-recording-weighted prototypes exactly rather than
+    # estimating their means from a randomly sampled support epoch.
+    recording_sizes = Counter((r["species"], r["xc_id"]) for r in train)
+    counts = np.array([sum(species == label for species, _ in recording_sizes)
+                       for label in labels])
     for i in range(len(support)):
         x, target = support[i]
         indices = target[:, 0].astype(int)
         features = extractor(x, training=False).numpy()
-        np.add.at(sums, indices, features)
-        np.add.at(counts, indices, 1)
+        batch_rows = train[i * args.batch_size:(i + 1) * args.batch_size]
+        sizes = np.array([recording_sizes[r["species"], r["xc_id"]] for r in batch_rows])
+        np.add.at(sums, indices, features / sizes[:, None])
     centers = (sums / counts[:, None]).astype(np.float32)
     h = extractor.output
     layer = K.layers.Dense(len(labels), name="extended_logits")
@@ -251,10 +275,10 @@ def main():
     if args.dry_run is not None:
         if fewshot:
             parser.error("--dry-run supports supervised and KD stage-one training")
-        rows = smoke_subset(rows, args.manifest, args.dry_run)
-        args.min_images = args.epochs = 1
+        rows = smoke_subset(rows, args.manifest, args.dry_run, args.min_images)
+        args.epochs = 1
     counts = Counter(r["species"] for r in rows if r["split"] == "train")
-    labels = sorted(s for s,n in counts.items() if fewshot or n >= args.min_images)
+    labels = sorted(s for s,n in counts.items() if fewshot or args.dry_run is not None or n >= args.min_images)
     if len(labels) < 2:
         parser.error("Fewer than two eligible training species")
     selected = [r for r in rows if r["species"] in labels]
@@ -279,7 +303,8 @@ def main():
         fit(model, training, validation, args, "finetune", args.epochs, teacher is not None)
     inference_model(model).save(args.output / "model.keras")
     (args.output / "labels.json").write_text(json.dumps(labels, indent=2))
-    config = dict(vars(args), tensorflow=tf.__version__, train_counts=counts,
+    config = dict(vars(args), tensorflow=tf.__version__, train_counts=Counter(r["species"] for r in train),
+                  training_sampling="equal_recording_within_species_v1",
                   manifest_sha256=hashlib.sha256(args.manifest.read_bytes()).hexdigest())
     (args.output / "run.json").write_text(json.dumps(config, default=str, indent=2))
 

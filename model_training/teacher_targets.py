@@ -30,10 +30,9 @@ def main():
     args = parser.parse_args()
     rows = records(args.manifest)
     if args.dry_run is not None:
-        rows = smoke_subset(rows, args.manifest, args.dry_run)
-        args.min_images = 1
+        rows = smoke_subset(rows, args.manifest, args.dry_run, args.min_images)
     counts = Counter(r["species"] for r in rows if r["split"] == "train")
-    labels = sorted(s for s, n in counts.items() if n >= args.min_images)
+    labels = sorted(s for s, n in counts.items() if args.dry_run is not None or n >= args.min_images)
     if len(labels) < 2:
         parser.error("Fewer than two eligible training species")
     extract(rows, labels, args.output, args.model, args.labels)
